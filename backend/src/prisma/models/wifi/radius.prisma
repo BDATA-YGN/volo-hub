@@ -53,6 +53,9 @@ model RadiusSession {
   /// Stale-session cron + status-filtered scans
   @@index([status, startedAt], map: "idx_wf_radius_session__status__started_at")
   @@index([startedAt], map: "idx_wf_radius_session__started_at")
+  // Partial idx_wf_radius_session__nas_open (nas_ip_address, started_at)
+  // WHERE stopped_at IS NULL is raw SQL in
+  // 20261108133000_radius_session_nas_open_index. Do not drop it on migrate diff.
   @@map("wf_radius_session")
 }
 

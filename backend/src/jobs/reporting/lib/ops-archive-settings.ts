@@ -1,4 +1,5 @@
 import type { PrismaClient } from '@/generated/prisma/client';
+import { resolveJobCron } from '../../job-schedule';
 
 const toBool = (v: string | undefined, fallback: boolean) =>
   v === undefined ? fallback : ['true', '1', 'yes'].includes(v.toLowerCase());
@@ -39,7 +40,7 @@ export type OpsArchiveSettings = {
 
 export const OPS_ARCHIVE_DEFAULTS: OpsArchiveSettings = {
   enabled: true,
-  cron: '30 4 * * *',
+  cron: '10 5 * * *',
   batchSize: 500,
 
   credentialGraceDays: 7,
@@ -83,7 +84,7 @@ export async function loadOpsArchiveSettings(prisma: PrismaClient): Promise<OpsA
 
   return {
     enabled: toBool(m.get('ops_archive_enabled'), OPS_ARCHIVE_DEFAULTS.enabled),
-    cron: m.get('ops_archive_cron')?.trim() || OPS_ARCHIVE_DEFAULTS.cron,
+    cron: resolveJobCron(m.get('ops_archive_cron'), OPS_ARCHIVE_DEFAULTS.cron, '30 4 * * *'),
     batchSize: batch,
     credentialGraceDays: Math.max(
       1,

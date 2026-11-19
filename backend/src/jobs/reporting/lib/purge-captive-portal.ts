@@ -1,5 +1,6 @@
 import type { PrismaClient } from '@/generated/prisma/client';
 import { logger } from '@/logging/logger';
+import { createArchiveBudget } from './archive-budget';
 
 /** Purges stale captive portal session rows (hot table only — short-lived data). */
 export async function purgeCaptivePortalSessions(
@@ -9,8 +10,9 @@ export async function purgeCaptivePortalSessions(
 ): Promise<number> {
   const cutoff = new Date(Date.now() - retentionDays * 86_400_000);
   let removed = 0;
+  const budget = createArchiveBudget();
 
-  while (true) {
+  while (budget.allow()) {
     const rows = await prisma.captivePortalSession.findMany({
       where: { createdAt: { lt: cutoff } },
       select: { id: true },
@@ -24,6 +26,9 @@ export async function purgeCaptivePortalSessions(
     if (rows.length < batchSize) break;
   }
 
+  if (budget.hitCap()) {
+    logger.info('[ops-archive] captive portal purge paused at batch cap; continues next run');
+  }
   logger.info(`[ops-archive] captive portal sessions purged: ${removed}`);
   return removed;
 }

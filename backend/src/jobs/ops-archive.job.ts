@@ -22,6 +22,7 @@ import {
   loadOpsArchiveSettings,
   OPS_ARCHIVE_DEFAULTS,
 } from './reporting/lib/ops-archive-settings';
+import { acquireJobLock, releaseJobLock } from './job-lock';
 
 const prisma = PrismaDBConnection.getConnection();
 
@@ -44,6 +45,7 @@ export async function runOpsArchiveTick(): Promise<void> {
     logger.warn('[ops-archive] Previous run still in progress; skipping');
     return;
   }
+  await acquireJobLock();
   running = true;
   const startedAt = Date.now();
 
@@ -94,11 +96,17 @@ export async function runOpsArchiveTick(): Promise<void> {
       cfg.batchSize
     );
 
-    const [radiusPurged, credentialsPurged, salesPurged] = await Promise.all([
-      purgeExpiredRadiusArchives(prisma, radiusArchiveCutoff, cfg.batchSize),
-      purgeExpiredCredentialArchives(prisma, cfg.credentialArchiveRetentionDays, cfg.batchSize),
-      purgeExpiredSaleOrderArchives(prisma, cfg.saleOrderArchiveRetentionDays, cfg.batchSize),
-    ]);
+    const radiusPurged = await purgeExpiredRadiusArchives(prisma, radiusArchiveCutoff, cfg.batchSize);
+    const credentialsPurged = await purgeExpiredCredentialArchives(
+      prisma,
+      cfg.credentialArchiveRetentionDays,
+      cfg.batchSize,
+    );
+    const salesPurged = await purgeExpiredSaleOrderArchives(
+      prisma,
+      cfg.saleOrderArchiveRetentionDays,
+      cfg.batchSize,
+    );
 
     logger.info(
       `[ops-archive] Tick done in ${Date.now() - startedAt}ms ` +
@@ -111,6 +119,7 @@ export async function runOpsArchiveTick(): Promise<void> {
     logger.error('[ops-archive] Tick failed', { err });
   } finally {
     running = false;
+    releaseJobLock();
   }
 }
 

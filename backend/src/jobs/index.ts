@@ -12,6 +12,12 @@ import { startCredentialSyncJob } from './credential-sync.job';
  * single broken job never prevents the others from running.
  */
 export const startAllJobs = async (): Promise<void> => {
+  const instanceId = process.env.INSTANCE_ID;
+  if (instanceId !== undefined && instanceId !== '' && instanceId !== '0') {
+    logger.info(`[jobs] Skipping crons on INSTANCE_ID=${instanceId}`);
+    return;
+  }
+
   const jobs: { name: string; run: () => Promise<unknown> }[] = [
     { name: 'log-cleanup', run: startLogCleanupJob },
     { name: 'reporting-aggregate', run: startReportingAggregateJob },

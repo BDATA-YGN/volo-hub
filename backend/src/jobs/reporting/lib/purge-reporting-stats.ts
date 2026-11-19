@@ -1,5 +1,6 @@
 import type { PrismaClient } from '@/generated/prisma/client';
 import { logger } from '@/logging/logger';
+import { createArchiveBudget } from './archive-budget';
 
 /**
  * Hard-deletes pre-aggregated stat rows older than retention.
@@ -15,8 +16,10 @@ export async function purgeOldReportingStats(
   const cutoff = new Date(Date.now() - retentionDays * 86_400_000);
   let dailySales = 0;
   let dailyRadius = 0;
+  const salesBudget = createArchiveBudget();
+  const radiusBudget = createArchiveBudget();
 
-  while (true) {
+  while (salesBudget.allow()) {
     const rows = await prisma.dailySalesStat.findMany({
       where: { date: { lt: cutoff } },
       select: { id: true },
@@ -30,7 +33,7 @@ export async function purgeOldReportingStats(
     if (rows.length < batchSize) break;
   }
 
-  while (true) {
+  while (radiusBudget.allow()) {
     const rows = await prisma.dailyRadiusUsageStat.findMany({
       where: { date: { lt: cutoff } },
       select: { id: true },
@@ -44,6 +47,9 @@ export async function purgeOldReportingStats(
     if (rows.length < batchSize) break;
   }
 
+  if (salesBudget.hitCap() || radiusBudget.hitCap()) {
+    logger.info('[ops-archive] reporting stats purge paused at batch cap; continues next run');
+  }
   logger.info(
     `[ops-archive] reporting stats purged: dailySales=${dailySales}, dailyRadius=${dailyRadius}`
   );

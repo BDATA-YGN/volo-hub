@@ -1,5 +1,6 @@
 import type { PrismaClient } from '@/generated/prisma/client';
 import { logger } from '@/logging/logger';
+import { createArchiveBudget } from './archive-budget';
 
 /**
  * Archives closed sale orders (snapshot includes items + payments), then removes hot rows.
@@ -11,8 +12,9 @@ export async function archiveSaleOrders(
 ): Promise<number> {
   const cutoff = new Date(Date.now() - hotRetentionDays * 86_400_000);
   let archived = 0;
+  const budget = createArchiveBudget();
 
-  while (true) {
+  while (budget.allow()) {
     const deleted = await prisma.$executeRaw`
       WITH picked AS (
         SELECT o.id
@@ -96,6 +98,9 @@ export async function archiveSaleOrders(
     if (deleted === 0) break;
   }
 
+  if (budget.hitCap()) {
+    logger.info('[ops-archive] sale order archive paused at batch cap; continues next run');
+  }
   logger.info(`[ops-archive] sale orders archived: ${archived}`);
   return archived;
 }
@@ -108,8 +113,9 @@ export async function purgeDraftSaleOrders(
 ): Promise<number> {
   const cutoff = new Date(Date.now() - draftRetentionDays * 86_400_000);
   let removed = 0;
+  const budget = createArchiveBudget();
 
-  while (true) {
+  while (budget.allow()) {
     const deleted = await prisma.$executeRaw`
       WITH picked AS (
         SELECT o.id
@@ -140,6 +146,9 @@ export async function purgeDraftSaleOrders(
     if (deleted === 0) break;
   }
 
+  if (budget.hitCap()) {
+    logger.info('[ops-archive] draft sale purge paused at batch cap; continues next run');
+  }
   logger.info(`[ops-archive] draft sale orders purged: ${removed}`);
   return removed;
 }
@@ -152,8 +161,9 @@ export async function purgeExpiredSaleOrderArchives(
   if (retentionDays <= 0) return 0;
   const cutoff = new Date(Date.now() - retentionDays * 86_400_000);
   let removed = 0;
+  const budget = createArchiveBudget();
 
-  while (true) {
+  while (budget.allow()) {
     const rows = await prisma.saleOrderArchive.findMany({
       where: { archivedAt: { lt: cutoff } },
       select: { id: true },
@@ -167,6 +177,9 @@ export async function purgeExpiredSaleOrderArchives(
     if (rows.length < batchSize) break;
   }
 
+  if (budget.hitCap()) {
+    logger.info('[ops-archive] sale archive purge paused at batch cap; continues next run');
+  }
   logger.info(`[ops-archive] sale order archives purged: ${removed}`);
   return removed;
 }

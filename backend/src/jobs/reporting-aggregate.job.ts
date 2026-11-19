@@ -11,18 +11,36 @@ import {
   AGGREGATE_DEFAULTS,
   loadReportingAggregateSettings,
 } from './reporting/lib/settings';
+import { acquireJobLock, releaseJobLock, tryAcquireJobLock } from './job-lock';
 
 const prisma = PrismaDBConnection.getConnection();
 
 let scheduled: ScheduledTask | null = null;
 let rollupScheduled: ScheduledTask | null = null;
+let backfillScheduled: ScheduledTask | null = null;
 let activeCron: string | null = null;
 let activeRollupCron: string | null = null;
 let running = false;
 let rollupRunning = false;
 
-export async function runReportingAggregateTick(): Promise<void> {
+const REPORTING_BACKFILL_CRON = '50 5 * * *';
+
+export async function runReportingAggregateTick(options?: {
+  backfill?: boolean;
+  wait?: boolean;
+}): Promise<void> {
+  if (!options?.wait && running) {
+    logger.warn('[reporting-aggregate] Previous run still in progress; skipping');
+    return;
+  }
+  if (options?.wait) {
+    await acquireJobLock();
+  } else if (!tryAcquireJobLock()) {
+    logger.info('[reporting-aggregate] Another maintenance job is running; skipping tick');
+    return;
+  }
   if (running) {
+    releaseJobLock();
     logger.warn('[reporting-aggregate] Previous run still in progress; skipping');
     return;
   }
@@ -39,16 +57,25 @@ export async function runReportingAggregateTick(): Promise<void> {
     const from = addUtcDays(today, -(cfg.lookbackDays - 1));
     const lookbackDays = eachUtcDay(from, today);
     const lookbackKeys = new Set(lookbackDays.map((d) => d.toISOString()));
-
-    const backfillFrom = addUtcDays(today, -(cfg.backfillDays - 1));
-    const staleDays = (await findDaysNeedingRebuild(prisma, backfillFrom, today))
-      .filter((day) => !lookbackKeys.has(day.toISOString()))
-      .slice(0, cfg.backfillBatch);
+    const priorDays = options?.backfill
+      ? eachUtcDay(addUtcDays(today, -2), addUtcDays(today, -1)).filter(
+          (day) => !lookbackKeys.has(day.toISOString()),
+        )
+      : [];
+    const foundDays = options?.backfill
+      ? (await findDaysNeedingRebuild(prisma, addUtcDays(today, -(cfg.backfillDays - 1)), today))
+          .filter((day) => !lookbackKeys.has(day.toISOString()))
+      : [];
+    const covered = new Set(priorDays.map((day) => day.toISOString()));
+    const staleDays = [
+      ...priorDays,
+      ...foundDays.filter((day) => !covered.has(day.toISOString())),
+    ].slice(0, cfg.backfillBatch);
 
     const days = [...lookbackDays, ...staleDays];
 
     logger.info(
-      `[reporting-aggregate] Tick start (lookback=${lookbackDays.length}d, backfill=${staleDays.length}d, window=${cfg.backfillDays}d)`
+      `[reporting-aggregate] Tick start (lookback=${lookbackDays.length}d, backfill=${staleDays.length}d, window=${options?.backfill ? cfg.backfillDays : 0}d)`
     );
 
     let salesBuckets = 0;
@@ -65,11 +92,18 @@ export async function runReportingAggregateTick(): Promise<void> {
     logger.error('[reporting-aggregate] Tick failed', { err });
   } finally {
     running = false;
+    releaseJobLock();
   }
 }
 
 export async function runReportingRollupTick(): Promise<void> {
   if (rollupRunning) {
+    logger.warn('[reporting-rollup] Previous run still in progress; skipping');
+    return;
+  }
+  await acquireJobLock();
+  if (rollupRunning) {
+    releaseJobLock();
     logger.warn('[reporting-rollup] Previous run still in progress; skipping');
     return;
   }
@@ -88,6 +122,7 @@ export async function runReportingRollupTick(): Promise<void> {
     logger.error('[reporting-rollup] Tick failed', { err });
   } finally {
     rollupRunning = false;
+    releaseJobLock();
   }
 }
 
@@ -133,9 +168,15 @@ export const startReportingAggregateJob = async (): Promise<ScheduledTask | null
   const cfg = await loadReportingAggregateSettings(prisma);
   scheduleAggregate(cfg.cron);
   scheduleRollup(cfg.rollupCron);
+  backfillScheduled?.stop();
+  backfillScheduled = cron.schedule(
+    REPORTING_BACKFILL_CRON,
+    () => void runReportingAggregateTick({ backfill: true, wait: true }),
+    { timezone: process.env.TZ || APP_TIMEZONE },
+  );
 
   logger.info(
-    `[reporting-aggregate] Scheduled aggregate="${cfg.cron}" rollup="${cfg.rollupCron}" (enabled=${cfg.enabled}, lookback=${cfg.lookbackDays}d)`
+    `[reporting-aggregate] Scheduled aggregate="${cfg.cron}" backfill="${REPORTING_BACKFILL_CRON}" rollup="${cfg.rollupCron}" (enabled=${cfg.enabled}, lookback=${cfg.lookbackDays}d)`
   );
 
   cron.schedule('0 * * * *', () => {

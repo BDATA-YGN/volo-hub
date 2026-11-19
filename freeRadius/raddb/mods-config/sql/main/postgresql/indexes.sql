@@ -37,6 +37,12 @@ CREATE INDEX IF NOT EXISTS wf_radius_session_acct_nas_open_idx
 	ON wf_radius_session (acct_session_id, nas_ip_address)
 	WHERE stopped_at IS NULL;
 
+-- Accounting-On/Off filters nas_ip_address without acct_session_id.
+-- Same index as migration 20261108133000_radius_session_nas_open_index.
+CREATE INDEX IF NOT EXISTS idx_wf_radius_session__nas_open
+	ON wf_radius_session (nas_ip_address, started_at)
+	WHERE stopped_at IS NULL;
+
 CREATE INDEX IF NOT EXISTS wf_radius_session_user_open_idx
 	ON wf_radius_session (user_name)
 	WHERE stopped_at IS NULL;

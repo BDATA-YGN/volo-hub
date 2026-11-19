@@ -1,5 +1,6 @@
 import type { PrismaClient } from '@/generated/prisma/client';
 import { logger } from '@/logging/logger';
+import { createArchiveBudget } from './archive-budget';
 
 /**
  * Copies stopped RADIUS sessions older than `hotCutoff` to archive, then deletes from hot table.
@@ -10,8 +11,9 @@ export async function archiveRadiusSessions(
   batchSize: number
 ): Promise<number> {
   let archived = 0;
+  const budget = createArchiveBudget();
 
-  while (true) {
+  while (budget.allow()) {
     const deleted = await prisma.$executeRaw`
       WITH picked AS (
         SELECT s.id
@@ -67,6 +69,9 @@ export async function archiveRadiusSessions(
     if (deleted === 0) break;
   }
 
+  if (budget.hitCap()) {
+    logger.info('[ops-archive] radius session archive paused at batch cap; continues next run');
+  }
   logger.info(`[ops-archive] radius sessions archived: ${archived}`);
   return archived;
 }
@@ -77,8 +82,9 @@ export async function purgeExpiredRadiusArchives(
   batchSize: number
 ): Promise<number> {
   let removed = 0;
+  const budget = createArchiveBudget();
 
-  while (true) {
+  while (budget.allow()) {
     const rows = await prisma.radiusSessionArchive.findMany({
       where: {
         OR: [
@@ -97,6 +103,9 @@ export async function purgeExpiredRadiusArchives(
     if (rows.length < batchSize) break;
   }
 
+  if (budget.hitCap()) {
+    logger.info('[ops-archive] radius archive purge paused at batch cap; continues next run');
+  }
   logger.info(`[ops-archive] radius session archives purged: ${removed}`);
   return removed;
 }

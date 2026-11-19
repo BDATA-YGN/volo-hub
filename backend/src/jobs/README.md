@@ -9,11 +9,14 @@ are ready (`initializeCronJobs()` → `startAllJobs()`).
 
 | Job | Default schedule | Purpose |
 |-----|------------------|---------|
-| `log-cleanup` | `0 3 * * *` daily | Purges expired audit and login logs |
+| `log-cleanup` | `20 3 * * *` daily | Purges expired audit and login logs, one table at a time |
 | `credential-sync` | `*/15 * * * *` every 15 min | Closes stale RADIUS sessions (1h idle); marks tokens `CONSUMED` / `EXPIRED`; refreshes `timeRemainingSec` |
-| `reporting-aggregate` | `15 * * * *` hourly | Builds `rpt_daily_*` stat tables from operational data |
-| `reporting-aggregate` | `30 2 1 * *` monthly | Rolls daily → monthly → yearly sales stats |
-| `ops-archive` | `30 4 * * *` daily | Archives/purges operational tables (see below) |
+| `reporting-aggregate` | `40 * * * *` hourly | Rebuilds today's `rpt_daily_*` stats |
+| `reporting-aggregate` | `50 5 * * *` daily | Catches up older days that still need a rebuild |
+| `reporting-aggregate` | `10 2 1 * *` monthly | Rolls daily → monthly → yearly sales stats |
+| `ops-archive` | `10 5 * * *` daily | Archives/purges operational tables (see below) |
+
+A stored cron that an admin set to something other than the previous default is kept. Each maintenance job takes a process-wide turn, and each archive or purge step stops after 20 batches and continues the next night. The boot credential-sync runs 90 seconds after startup.
 
 All schedules and retention values are configurable via **App Settings** (`ops` category).
 

@@ -293,7 +293,7 @@ export class Controller {
         message: 'Success',
         data: {
           enabled: (get('log_cleanup_enabled') ?? 'false').toLowerCase() === 'true',
-          cron: get('log_cleanup_cron') ?? '0 3 * * *',
+          cron: get('log_cleanup_cron') ?? '20 3 * * *',
           auditRetentionDays: auditDays,
           loginRetentionDays: loginDays,
           batchSize: Number(get('log_cleanup_batch_size') ?? 5000),

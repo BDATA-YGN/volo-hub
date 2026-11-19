@@ -2,6 +2,9 @@ import cron, { ScheduledTask } from 'node-cron';
 import PrismaDBConnection from '@/prisma/prisma-client';
 import { logger } from '@/logging/logger';
 import { APP_TIMEZONE } from '@/utils/app-time';
+import { releaseJobLock, tryAcquireJobLock } from './job-lock';
+import { resolveJobCron } from './job-schedule';
+import { createArchiveBudget } from './reporting/lib/archive-budget';
 
 const prisma = PrismaDBConnection.getConnection();
 
@@ -15,7 +18,7 @@ interface LogRetentionConfig {
 
 const DEFAULTS: LogRetentionConfig = {
   enabled: true,
-  cron: '0 3 * * *',
+  cron: '20 3 * * *',
   auditRetentionDays: 90,
   loginRetentionDays: 60,
   batchSize: 5000,
@@ -45,7 +48,7 @@ const loadConfig = async (): Promise<LogRetentionConfig> => {
     const m = new Map(rows.map((r) => [r.key, r.value]));
     return {
       enabled: toBool(m.get('log_cleanup_enabled'), DEFAULTS.enabled),
-      cron: m.get('log_cleanup_cron')?.trim() || DEFAULTS.cron,
+      cron: resolveJobCron(m.get('log_cleanup_cron'), DEFAULTS.cron, '0 3 * * *'),
       auditRetentionDays: toInt(m.get('audit_log_retention_days'), DEFAULTS.auditRetentionDays),
       loginRetentionDays: toInt(m.get('login_log_retention_days'), DEFAULTS.loginRetentionDays),
       batchSize: Math.max(100, toInt(m.get('log_cleanup_batch_size'), DEFAULTS.batchSize)),
@@ -68,12 +71,15 @@ const deleteInBatches = async (
     return 0;
   }
   let removed = 0;
-  let safety = 1000;
-  while (safety-- > 0) {
+  const budget = createArchiveBudget();
+  while (budget.allow()) {
     const n = await deleteBatch(batchSize);
     if (n <= 0) break;
     removed += n;
     if (n < batchSize) break;
+  }
+  if (budget.hitCap()) {
+    logger.info(`[log-cleanup] ${label} paused at batch cap; continues next run`);
   }
   logger.info(`[log-cleanup] ${label}: deleted ${removed} of ${initial} expired rows`);
   return removed;
@@ -133,6 +139,10 @@ const runOnce = async () => {
     logger.warn('[log-cleanup] Previous run still in progress; skipping tick');
     return;
   }
+  if (!tryAcquireJobLock()) {
+    logger.info('[log-cleanup] Another maintenance job is running; skipping tick');
+    return;
+  }
   running = true;
   const startedAt = Date.now();
   try {
@@ -144,10 +154,8 @@ const runOnce = async () => {
     logger.info(
       `[log-cleanup] Tick start (audit=${cfg.auditRetentionDays}d, login=${cfg.loginRetentionDays}d, batch=${cfg.batchSize})`,
     );
-    const [audit, login] = await Promise.all([
-      cleanupAuditLogs(cfg.auditRetentionDays, cfg.batchSize),
-      cleanupLoginLogs(cfg.loginRetentionDays, cfg.batchSize),
-    ]);
+    const audit = await cleanupAuditLogs(cfg.auditRetentionDays, cfg.batchSize);
+    const login = await cleanupLoginLogs(cfg.loginRetentionDays, cfg.batchSize);
     logger.info(
       `[log-cleanup] Tick done in ${Date.now() - startedAt}ms (audit=${audit}, login=${login})`,
     );
@@ -155,6 +163,7 @@ const runOnce = async () => {
     logger.error('[log-cleanup] Tick failed', { err });
   } finally {
     running = false;
+    releaseJobLock();
   }
 };
 
