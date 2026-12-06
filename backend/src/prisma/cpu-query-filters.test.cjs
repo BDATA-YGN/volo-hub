@@ -91,9 +91,15 @@ test('interim and alive are one upsert and keep the accounting guards', () => {
   assert.match(apply, /credential_id = COALESCE\(wf_radius_session\.credential_id, EXCLUDED\.credential_id\)/);
 });
 
-test('start refresh skips a bound credential and start still does not write octets', () => {
+test('start refresh does not reference rs inside the credential lookup', () => {
   const start = section(queries, 'start');
-  assert.match(start, /WHERE rs\.credential_id IS NULL/);
+  const refreshAt = start.indexOf('UPDATE wf_radius_session AS rs');
+  assert.ok(refreshAt > 0);
+  const refresh = start.slice(refreshAt, start.indexOf('INSERT INTO wf_radius_session', refreshAt));
+  const lookupAt = refresh.indexOf('FROM wf_credential');
+  const lookup = refresh.slice(lookupAt, refresh.indexOf(') AS c ON true', lookupAt));
+  assert.equal(lookup.includes('rs.credential_id'), false);
+  assert.match(refresh, /credential_id = COALESCE\(rs\.credential_id, c\.credential_id\)/);
   assert.match(start, /rs\.stopped_at IS NULL/);
   assert.match(start, /e\.stopped_at IS NOT NULL/);
   assert.match(start, /WHERE wf_radius_session\.stopped_at IS NULL/);
