@@ -164,6 +164,126 @@ function serializeSession(row: SessionRow | (Omit<SessionRow, 'org' | 'station' 
   };
 }
 
+type LiveSessionSummary = {
+  activeCount: number;
+  interimCount: number;
+  stoppedToday: number;
+  stoppedRecent: number;
+  activeTotalBytes: string;
+  activeInputBytes: string;
+  activeOutputBytes: string;
+};
+
+const EMPTY_LIVE_SUMMARY: LiveSessionSummary = {
+  activeCount: 0,
+  interimCount: 0,
+  stoppedToday: 0,
+  stoppedRecent: 0,
+  activeTotalBytes: '0',
+  activeInputBytes: '0',
+  activeOutputBytes: '0',
+};
+
+/** Same station rule as baseScopeWhere. null means the allow-list rejects the request. */
+function summaryStationSql(
+  query: AuthenticatedRequest['query'],
+  allowedStationIds: string[] | null
+): Prisma.Sql | null {
+  const stationId = typeof query.stationId === 'string' ? query.stationId.trim() : '';
+  if (stationId) {
+    if (allowedStationIds && !allowedStationIds.includes(stationId)) return null;
+    return Prisma.sql`AND station_id = ${stationId}`;
+  }
+  if (!allowedStationIds) return Prisma.empty;
+  if (allowedStationIds.length === 0) return null;
+  return Prisma.sql`AND station_id IN (${Prisma.join(allowedStationIds)})`;
+}
+
+/**
+ * One scan for the five summary counts and the active byte sums.
+ * Predicates match the previous separate counts: active is START/INTERIM
+ * and open, interim is INTERIM and open, stopped today is STOP since local
+ * midnight, stopped recent is STOP within 24 hours. Byte sums use the active set.
+ */
+async function loadLiveSessionSummary(
+  prisma: PrismaClient,
+  orgId: string,
+  query: AuthenticatedRequest['query'],
+  allowedStationIds: string[] | null,
+  todayStart: Date,
+  recentSince: Date
+): Promise<LiveSessionSummary> {
+  const stationSql = summaryStationSql(query, allowedStationIds);
+  if (stationSql === null) return { ...EMPTY_LIVE_SUMMARY };
+
+  const rows = await prisma.$queryRaw<
+    Array<{
+      active_count: number;
+      interim_count: number;
+      stopped_today: number;
+      stopped_recent: number;
+      active_total_bytes: string;
+      active_input_bytes: string;
+      active_output_bytes: string;
+    }>
+  >`
+    SELECT
+      COUNT(*) FILTER (
+        WHERE status IN ('START'::"RadiusAcctStatus", 'INTERIM'::"RadiusAcctStatus")
+          AND stopped_at IS NULL
+      )::int AS active_count,
+      COUNT(*) FILTER (
+        WHERE status = 'INTERIM'::"RadiusAcctStatus"
+          AND stopped_at IS NULL
+      )::int AS interim_count,
+      COUNT(*) FILTER (
+        WHERE status = 'STOP'::"RadiusAcctStatus"
+          AND stopped_at >= ${todayStart}
+      )::int AS stopped_today,
+      COUNT(*) FILTER (
+        WHERE status = 'STOP'::"RadiusAcctStatus"
+          AND stopped_at >= ${recentSince}
+      )::int AS stopped_recent,
+      COALESCE(SUM("totalBytes") FILTER (
+        WHERE status IN ('START'::"RadiusAcctStatus", 'INTERIM'::"RadiusAcctStatus")
+          AND stopped_at IS NULL
+      ), 0)::text AS active_total_bytes,
+      COALESCE(SUM("inputBytes") FILTER (
+        WHERE status IN ('START'::"RadiusAcctStatus", 'INTERIM'::"RadiusAcctStatus")
+          AND stopped_at IS NULL
+      ), 0)::text AS active_input_bytes,
+      COALESCE(SUM("outputBytes") FILTER (
+        WHERE status IN ('START'::"RadiusAcctStatus", 'INTERIM'::"RadiusAcctStatus")
+          AND stopped_at IS NULL
+      ), 0)::text AS active_output_bytes
+    FROM wf_radius_session
+    WHERE org_id = ${orgId}
+      ${stationSql}
+      AND (
+        (
+          status IN ('START'::"RadiusAcctStatus", 'INTERIM'::"RadiusAcctStatus")
+          AND stopped_at IS NULL
+        )
+        OR (
+          status = 'STOP'::"RadiusAcctStatus"
+          AND stopped_at >= LEAST(${todayStart}::timestamptz, ${recentSince}::timestamptz)
+        )
+      )
+  `;
+
+  const row = rows[0];
+  if (!row) return { ...EMPTY_LIVE_SUMMARY };
+  return {
+    activeCount: row.active_count,
+    interimCount: row.interim_count,
+    stoppedToday: row.stopped_today,
+    stoppedRecent: row.stopped_recent,
+    activeTotalBytes: row.active_total_bytes,
+    activeInputBytes: row.active_input_bytes,
+    activeOutputBytes: row.active_output_bytes,
+  };
+}
+
 function listOrderBy(
   view: string
 ): Prisma.RadiusSessionOrderByWithRelationInput[] {
@@ -255,26 +375,11 @@ export class NetworkRadiusLiveSessionsController {
 
       const view = typeof req.query.view === 'string' ? req.query.view.trim().toLowerCase() : 'active';
       const where = buildListWhere(req.query, orgId, allowedStationIds);
-      const scopeWhere = baseScopeWhere(req.query, orgId, allowedStationIds);
       const { page, limit, skip, take } = parsePagination(req.query);
       const todayStart = startOfToday();
       const recentSince = new Date(Date.now() - 24 * 60 * 60 * 1000);
 
-      const activeWhere: Prisma.RadiusSessionWhereInput = {
-        ...scopeWhere,
-        status: { in: ['START', 'INTERIM'] },
-        stoppedAt: null,
-      };
-
-      const [
-        rows,
-        total,
-        activeCount,
-        interimCount,
-        stoppedToday,
-        stoppedRecent,
-        activeBytesAgg,
-      ] = await Promise.all([
+      const [rows, total, summary] = await Promise.all([
         this.prisma.radiusSession.findMany({
           where,
           select: sessionSelect,
@@ -283,28 +388,14 @@ export class NetworkRadiusLiveSessionsController {
           take,
         }),
         this.prisma.radiusSession.count({ where }),
-        this.prisma.radiusSession.count({ where: activeWhere }),
-        this.prisma.radiusSession.count({
-          where: { ...scopeWhere, status: 'INTERIM', stoppedAt: null },
-        }),
-        this.prisma.radiusSession.count({
-          where: {
-            ...scopeWhere,
-            status: 'STOP',
-            stoppedAt: { gte: todayStart },
-          },
-        }),
-        this.prisma.radiusSession.count({
-          where: {
-            ...scopeWhere,
-            status: 'STOP',
-            stoppedAt: { gte: recentSince },
-          },
-        }),
-        this.prisma.radiusSession.aggregate({
-          where: activeWhere,
-          _sum: { totalBytes: true, inputBytes: true, outputBytes: true },
-        }),
+        loadLiveSessionSummary(
+          this.prisma,
+          orgId,
+          req.query,
+          allowedStationIds,
+          todayStart,
+          recentSince
+        ),
       ]);
 
       responseSuccess(res, {
@@ -316,13 +407,13 @@ export class NetworkRadiusLiveSessionsController {
           total,
           totalPages: Math.max(1, Math.ceil(total / limit)),
           view,
-          activeCount,
-          interimCount,
-          stoppedToday,
-          stoppedRecent,
-          activeTotalBytes: activeBytesAgg._sum.totalBytes?.toString() ?? '0',
-          activeInputBytes: activeBytesAgg._sum.inputBytes?.toString() ?? '0',
-          activeOutputBytes: activeBytesAgg._sum.outputBytes?.toString() ?? '0',
+          activeCount: summary.activeCount,
+          interimCount: summary.interimCount,
+          stoppedToday: summary.stoppedToday,
+          stoppedRecent: summary.stoppedRecent,
+          activeTotalBytes: summary.activeTotalBytes,
+          activeInputBytes: summary.activeInputBytes,
+          activeOutputBytes: summary.activeOutputBytes,
         }),
       });
     }),

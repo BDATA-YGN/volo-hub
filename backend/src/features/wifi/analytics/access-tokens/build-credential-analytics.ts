@@ -251,48 +251,60 @@ async function countArchivedByAppBucket(
   return toBucketMap(rows);
 }
 
-async function countStationPlanByColumn(
+async function countStationPlanBreakdown(
   prisma: PrismaClient,
-  column: 'sold_at' | 'activated_at' | 'expires_at' | 'revoked_at',
   orgId: string,
   periodFrom: Date,
   periodTo: Date,
   filters?: CredentialFilters
-): Promise<StationPlanCountRow[]> {
-  const col = Prisma.raw(column);
-  return prisma.$queryRaw<StationPlanCountRow[]>`
-    SELECT station_id AS "stationId", plan_id AS "planId", COUNT(*)::int AS count
+): Promise<
+  Array<
+    StationPlanCountRow & {
+      sold: number;
+      activated: number;
+      expired: number;
+      revoked: number;
+      consumed: number;
+    }
+  >
+> {
+  return prisma.$queryRaw`
+    SELECT
+      station_id AS "stationId",
+      plan_id AS "planId",
+      COUNT(*) FILTER (
+        WHERE sold_at IS NOT NULL AND sold_at >= ${periodFrom} AND sold_at <= ${periodTo}
+      )::int AS sold,
+      COUNT(*) FILTER (
+        WHERE activated_at IS NOT NULL
+          AND activated_at >= ${periodFrom} AND activated_at <= ${periodTo}
+      )::int AS activated,
+      COUNT(*) FILTER (
+        WHERE expires_at IS NOT NULL AND expires_at >= ${periodFrom} AND expires_at <= ${periodTo}
+      )::int AS expired,
+      COUNT(*) FILTER (
+        WHERE revoked_at IS NOT NULL AND revoked_at >= ${periodFrom} AND revoked_at <= ${periodTo}
+      )::int AS revoked,
+      COUNT(*) FILTER (
+        WHERE status::text = 'CONSUMED'
+          AND updated_at >= ${periodFrom} AND updated_at <= ${periodTo}
+      )::int AS consumed
     FROM wf_credential
     WHERE org_id = ${orgId}
       AND deleted_at IS NULL
       ${planFilterSql(filters)}
       ${typeFilterSql(filters)}
       ${stationFilterSql(filters)}
-      AND ${col} IS NOT NULL
-      AND ${col} >= ${periodFrom}
-      AND ${col} <= ${periodTo}
-    GROUP BY 1, 2
-  `;
-}
-
-async function countConsumedByStationPlan(
-  prisma: PrismaClient,
-  orgId: string,
-  periodFrom: Date,
-  periodTo: Date,
-  filters?: CredentialFilters
-): Promise<StationPlanCountRow[]> {
-  return prisma.$queryRaw<StationPlanCountRow[]>`
-    SELECT station_id AS "stationId", plan_id AS "planId", COUNT(*)::int AS count
-    FROM wf_credential
-    WHERE org_id = ${orgId}
-      AND deleted_at IS NULL
-      ${planFilterSql(filters)}
-      ${typeFilterSql(filters)}
-      ${stationFilterSql(filters)}
-      AND status::text = 'CONSUMED'
-      AND updated_at >= ${periodFrom}
-      AND updated_at <= ${periodTo}
+      AND (
+        (sold_at IS NOT NULL AND sold_at >= ${periodFrom} AND sold_at <= ${periodTo})
+        OR (activated_at IS NOT NULL AND activated_at >= ${periodFrom} AND activated_at <= ${periodTo})
+        OR (expires_at IS NOT NULL AND expires_at >= ${periodFrom} AND expires_at <= ${periodTo})
+        OR (revoked_at IS NOT NULL AND revoked_at >= ${periodFrom} AND revoked_at <= ${periodTo})
+        OR (
+          status::text = 'CONSUMED'
+          AND updated_at >= ${periodFrom} AND updated_at <= ${periodTo}
+        )
+      )
     GROUP BY 1, 2
   `;
 }
@@ -324,12 +336,8 @@ async function loadSiteBreakdown(
   periodTo: Date,
   filters?: CredentialFilters
 ): Promise<CredentialSiteRow[]> {
-  const [sold, activated, expired, revoked, consumed, archived, stations, plans] = await Promise.all([
-    countStationPlanByColumn(prisma, 'sold_at', orgId, periodFrom, periodTo, filters),
-    countStationPlanByColumn(prisma, 'activated_at', orgId, periodFrom, periodTo, filters),
-    countStationPlanByColumn(prisma, 'expires_at', orgId, periodFrom, periodTo, filters),
-    countStationPlanByColumn(prisma, 'revoked_at', orgId, periodFrom, periodTo, filters),
-    countConsumedByStationPlan(prisma, orgId, periodFrom, periodTo, filters),
+  const [breakdown, archived, stations, plans] = await Promise.all([
+    countStationPlanBreakdown(prisma, orgId, periodFrom, periodTo, filters),
     countArchivedByStationPlan(prisma, orgId, periodFrom, periodTo, filters),
     prisma.wifiStation.findMany({
       where: { orgId, deletedAt: null },
@@ -398,11 +406,17 @@ async function loadSiteBreakdown(
     }
   };
 
-  applyRows(sold, 'sold');
-  applyRows(activated, 'activated');
-  applyRows(expired, 'expired');
-  applyRows(revoked, 'revoked');
-  applyRows(consumed, 'consumed');
+  const asCounts = (
+    rows: typeof breakdown,
+    metric: 'sold' | 'activated' | 'expired' | 'revoked' | 'consumed'
+  ): StationPlanCountRow[] =>
+    rows.map((row) => ({ stationId: row.stationId, planId: row.planId, count: row[metric] }));
+
+  applyRows(asCounts(breakdown, 'sold'), 'sold');
+  applyRows(asCounts(breakdown, 'activated'), 'activated');
+  applyRows(asCounts(breakdown, 'expired'), 'expired');
+  applyRows(asCounts(breakdown, 'revoked'), 'revoked');
+  applyRows(asCounts(breakdown, 'consumed'), 'consumed');
   applyRows(archived, 'archived');
 
   const rows = [...siteMap.values()].filter(hasPeriodActivity);
@@ -426,34 +440,58 @@ async function loadPeriodCounts(
   CredentialAnalyticsSummary,
   'soldInPeriod' | 'activatedInPeriod' | 'expiredInPeriod' | 'revokedInPeriod' | 'consumedInPeriod' | 'archivedInPeriod'
 >> {
-  const where = baseCredentialWhere(orgId, filters);
-  const inPeriod = { gte: periodFrom, lte: periodTo };
-  const [soldInPeriod, activatedInPeriod, expiredInPeriod, revokedInPeriod, consumedInPeriod, archivedInPeriod] =
-    await Promise.all([
-      prisma.credential.count({ where: { ...where, soldAt: inPeriod } }),
-      prisma.credential.count({ where: { ...where, activatedAt: inPeriod } }),
-      prisma.credential.count({ where: { ...where, expiresAt: inPeriod } }),
-      prisma.credential.count({ where: { ...where, revokedAt: inPeriod } }),
-      prisma.credential.count({
-        where: { ...where, status: 'CONSUMED', updatedAt: inPeriod },
-      }),
-      prisma.credentialArchive.count({
-        where: {
-          orgId,
-          archivedAt: inPeriod,
-          ...(filters?.planId ? { planId: filters.planId } : {}),
-          ...(filters?.type ? { type: filters.type as 'VOUCHER_TOKEN' | 'USER_PASSWORD' } : {}),
-        },
-      }),
-    ]);
+  const rows = await prisma.$queryRaw<
+    Array<{
+      sold: number;
+      activated: number;
+      expired: number;
+      revoked: number;
+      consumed: number;
+      archived: number;
+    }>
+  >`
+    SELECT
+      COUNT(*) FILTER (
+        WHERE sold_at >= ${periodFrom} AND sold_at <= ${periodTo}
+      )::int AS sold,
+      COUNT(*) FILTER (
+        WHERE activated_at >= ${periodFrom} AND activated_at <= ${periodTo}
+      )::int AS activated,
+      COUNT(*) FILTER (
+        WHERE expires_at >= ${periodFrom} AND expires_at <= ${periodTo}
+      )::int AS expired,
+      COUNT(*) FILTER (
+        WHERE revoked_at >= ${periodFrom} AND revoked_at <= ${periodTo}
+      )::int AS revoked,
+      COUNT(*) FILTER (
+        WHERE status::text = 'CONSUMED'
+          AND updated_at >= ${periodFrom} AND updated_at <= ${periodTo}
+      )::int AS consumed,
+      (
+        SELECT COUNT(*)::int
+        FROM wf_credential_archive
+        WHERE org_id = ${orgId}
+          ${planFilterSql(filters)}
+          ${typeFilterSql(filters)}
+          AND archived_at >= ${periodFrom}
+          AND archived_at <= ${periodTo}
+      ) AS archived
+    FROM wf_credential
+    WHERE org_id = ${orgId}
+      AND deleted_at IS NULL
+      ${planFilterSql(filters)}
+      ${typeFilterSql(filters)}
+      ${stationFilterSql(filters)}
+  `;
+  const row = rows[0];
 
   return {
-    soldInPeriod,
-    activatedInPeriod,
-    expiredInPeriod,
-    revokedInPeriod,
-    consumedInPeriod,
-    archivedInPeriod,
+    soldInPeriod: row?.sold ?? 0,
+    activatedInPeriod: row?.activated ?? 0,
+    expiredInPeriod: row?.expired ?? 0,
+    revokedInPeriod: row?.revoked ?? 0,
+    consumedInPeriod: row?.consumed ?? 0,
+    archivedInPeriod: row?.archived ?? 0,
   };
 }
 

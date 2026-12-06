@@ -92,17 +92,43 @@ function stationScope(filters?: LiveOpsFilters): { stationId?: string | { in: st
   return {};
 }
 
-function planCredentialFilter(filters?: LiveOpsFilters): { credential?: { planId: string } } {
-  return filters?.planId ? { credential: { planId: filters.planId } } : {};
+function textToSafeNumber(value: string | bigint | number | null | undefined): number {
+  if (value == null) return 0;
+  try {
+    const n = typeof value === 'bigint' ? value : BigInt(value);
+    const asNumber = Number(n);
+    return Number.isSafeInteger(asNumber) ? asNumber : 0;
+  } catch {
+    return 0;
+  }
 }
 
-function isSessionStalled(
-  startedAt: Date,
-  lastInterimAt: Date | null,
-  now: Date = new Date()
-): boolean {
-  const lastSeen = lastInterimAt ?? startedAt;
-  return now.getTime() - lastSeen.getTime() > STALLED_SESSION_MINUTES * 60 * 1000;
+/** null means the allow-list matches nothing, same as Prisma `in: []`. */
+function sessionStationSql(filters?: LiveOpsFilters): Prisma.Sql | null {
+  if (filters?.stationId) return Prisma.sql`AND rs.station_id = ${filters.stationId}`;
+  if (filters?.allowedStationIds) {
+    if (filters.allowedStationIds.length === 0) return null;
+    return Prisma.sql`AND rs.station_id IN (${Prisma.join(filters.allowedStationIds)})`;
+  }
+  return Prisma.empty;
+}
+
+function sessionPlanSql(filters?: LiveOpsFilters): Prisma.Sql {
+  if (!filters?.planId) return Prisma.empty;
+  return Prisma.sql`AND EXISTS (
+    SELECT 1 FROM wf_credential plan_cred
+    WHERE plan_cred.id = rs.credential_id
+      AND plan_cred.plan_id = ${filters.planId}
+  )`;
+}
+
+function credentialStationSql(filters?: LiveOpsFilters): Prisma.Sql | null {
+  if (filters?.stationId) return Prisma.sql`AND station_id = ${filters.stationId}`;
+  if (filters?.allowedStationIds) {
+    if (filters.allowedStationIds.length === 0) return null;
+    return Prisma.sql`AND station_id IN (${Prisma.join(filters.allowedStationIds)})`;
+  }
+  return Prisma.sql`AND station_id IS NOT NULL`;
 }
 
 function buildHourlySeries(
@@ -137,22 +163,6 @@ function statScopeFilter(filters?: LiveOpsFilters): Prisma.DailySalesStatWhereIn
   };
 }
 
-function credentialStationWhere(
-  orgId: string,
-  filters?: LiveOpsFilters
-): Prisma.CredentialWhereInput {
-  return {
-    orgId,
-    deletedAt: null,
-    ...(filters?.planId ? { planId: filters.planId } : {}),
-    ...(filters?.stationId
-      ? { stationId: filters.stationId }
-      : filters?.allowedStationIds
-        ? { stationId: { in: filters.allowedStationIds } }
-        : { stationId: { not: null } }),
-  };
-}
-
 async function loadTokenEventsByStation(
   prisma: PrismaClient,
   orgId: string,
@@ -160,62 +170,85 @@ async function loadTokenEventsByStation(
   windowTo: Date,
   filters?: LiveOpsFilters
 ): Promise<Map<string, Array<{ status: string; count: number }>>> {
-  const base = credentialStationWhere(orgId, filters);
-  const inDay = { gte: windowFrom, lte: windowTo };
   const TOKEN_STATUS_ORDER = ['SOLD', 'ACTIVATED', 'PAUSED', 'CONSUMED', 'EXPIRED', 'REVOKED'];
-
-  const [sold, activated, paused, consumed, expired, revoked] = await Promise.all([
-    prisma.credential.groupBy({
-      by: ['stationId'],
-      where: { ...base, soldAt: inDay },
-      _count: { _all: true },
-    }),
-    prisma.credential.groupBy({
-      by: ['stationId'],
-      where: { ...base, activatedAt: inDay },
-      _count: { _all: true },
-    }),
-    prisma.credential.groupBy({
-      by: ['stationId'],
-      where: { ...base, status: 'PAUSED', updatedAt: inDay },
-      _count: { _all: true },
-    }),
-    prisma.credential.groupBy({
-      by: ['stationId'],
-      where: { ...base, status: 'CONSUMED', updatedAt: inDay },
-      _count: { _all: true },
-    }),
-    prisma.credential.groupBy({
-      by: ['stationId'],
-      where: { ...base, expiresAt: inDay },
-      _count: { _all: true },
-    }),
-    prisma.credential.groupBy({
-      by: ['stationId'],
-      where: { ...base, revokedAt: inDay },
-      _count: { _all: true },
-    }),
-  ]);
-
   const map = new Map<string, Array<{ status: string; count: number }>>();
-  const add = (
-    rows: Array<{ stationId: string | null; _count: { _all: number } }>,
-    status: string
-  ) => {
-    for (const row of rows) {
-      if (!row.stationId || row._count._all <= 0) continue;
-      const list = map.get(row.stationId) ?? [];
-      list.push({ status, count: row._count._all });
-      map.set(row.stationId, list);
-    }
+  const stationSql = credentialStationSql(filters);
+  if (stationSql === null) return map;
+
+  const planSql = filters?.planId
+    ? Prisma.sql`AND plan_id = ${filters.planId}`
+    : Prisma.empty;
+
+  const rows = await prisma.$queryRaw<
+    Array<{
+      station_id: string;
+      sold: number;
+      activated: number;
+      paused: number;
+      consumed: number;
+      expired: number;
+      revoked: number;
+    }>
+  >`
+    SELECT
+      station_id,
+      COUNT(*) FILTER (
+        WHERE sold_at >= ${windowFrom} AND sold_at <= ${windowTo}
+      )::int AS sold,
+      COUNT(*) FILTER (
+        WHERE activated_at >= ${windowFrom} AND activated_at <= ${windowTo}
+      )::int AS activated,
+      COUNT(*) FILTER (
+        WHERE status = 'PAUSED'::"CredentialStatus"
+          AND updated_at >= ${windowFrom} AND updated_at <= ${windowTo}
+      )::int AS paused,
+      COUNT(*) FILTER (
+        WHERE status = 'CONSUMED'::"CredentialStatus"
+          AND updated_at >= ${windowFrom} AND updated_at <= ${windowTo}
+      )::int AS consumed,
+      COUNT(*) FILTER (
+        WHERE expires_at >= ${windowFrom} AND expires_at <= ${windowTo}
+      )::int AS expired,
+      COUNT(*) FILTER (
+        WHERE revoked_at >= ${windowFrom} AND revoked_at <= ${windowTo}
+      )::int AS revoked
+    FROM wf_credential
+    WHERE org_id = ${orgId}
+      AND deleted_at IS NULL
+      ${stationSql}
+      ${planSql}
+      AND (
+        (sold_at >= ${windowFrom} AND sold_at <= ${windowTo})
+        OR (activated_at >= ${windowFrom} AND activated_at <= ${windowTo})
+        OR (
+          status = 'PAUSED'::"CredentialStatus"
+          AND updated_at >= ${windowFrom} AND updated_at <= ${windowTo}
+        )
+        OR (
+          status = 'CONSUMED'::"CredentialStatus"
+          AND updated_at >= ${windowFrom} AND updated_at <= ${windowTo}
+        )
+        OR (expires_at >= ${windowFrom} AND expires_at <= ${windowTo})
+        OR (revoked_at >= ${windowFrom} AND revoked_at <= ${windowTo})
+      )
+    GROUP BY station_id
+  `;
+
+  const add = (stationId: string, status: string, count: number) => {
+    if (count <= 0) return;
+    const list = map.get(stationId) ?? [];
+    list.push({ status, count });
+    map.set(stationId, list);
   };
 
-  add(sold, 'SOLD');
-  add(activated, 'ACTIVATED');
-  add(paused, 'PAUSED');
-  add(consumed, 'CONSUMED');
-  add(expired, 'EXPIRED');
-  add(revoked, 'REVOKED');
+  for (const row of rows) {
+    add(row.station_id, 'SOLD', row.sold);
+    add(row.station_id, 'ACTIVATED', row.activated);
+    add(row.station_id, 'PAUSED', row.paused);
+    add(row.station_id, 'CONSUMED', row.consumed);
+    add(row.station_id, 'EXPIRED', row.expired);
+    add(row.station_id, 'REVOKED', row.revoked);
+  }
 
   for (const list of map.values()) {
     list.sort(
@@ -223,6 +256,151 @@ async function loadTokenEventsByStation(
     );
   }
   return map;
+}
+
+type LiveSessionRollup = {
+  activeSessions: number;
+  activeBytes: number;
+  stalledSessions: number;
+  sessionsStarted: number;
+  sessionsStopped: number;
+  uniqueCredentials: number;
+  sessionHourMap: Map<string, { count: number; bytes: number }>;
+  siteSessionMap: Map<
+    string,
+    { radiusStart: number; radiusInterim: number; radiusStop: number; totalBytes: number }
+  >;
+};
+
+function emptySessionRollup(): LiveSessionRollup {
+  return {
+    activeSessions: 0,
+    activeBytes: 0,
+    stalledSessions: 0,
+    sessionsStarted: 0,
+    sessionsStopped: 0,
+    uniqueCredentials: 0,
+    sessionHourMap: new Map(),
+    siteSessionMap: new Map(),
+  };
+}
+
+async function loadSessionRollup(
+  prisma: PrismaClient,
+  orgId: string,
+  windowFrom: Date,
+  windowTo: Date,
+  isToday: boolean,
+  now: Date,
+  filters?: LiveOpsFilters
+): Promise<LiveSessionRollup> {
+  const stationSql = sessionStationSql(filters);
+  if (stationSql === null) return emptySessionRollup();
+  const planSql = sessionPlanSql(filters);
+  const stalledBefore = new Date(now.getTime() - STALLED_SESSION_MINUTES * 60 * 1000);
+
+  const [activeRows, summaryRows, hourRows, siteRows] = await Promise.all([
+    isToday
+      ? prisma.$queryRaw<
+          Array<{ active_count: number; active_bytes: string; stalled_count: number }>
+        >`
+          SELECT
+            COUNT(*)::int AS active_count,
+            COALESCE(SUM(COALESCE(rs."totalBytes", 0)), 0)::text AS active_bytes,
+            COUNT(*) FILTER (
+              WHERE COALESCE(rs.last_interim_at, rs.started_at) < ${stalledBefore}
+            )::int AS stalled_count
+          FROM wf_radius_session rs
+          WHERE rs.org_id = ${orgId}
+            AND rs.status IN ('START'::"RadiusAcctStatus", 'INTERIM'::"RadiusAcctStatus")
+            ${stationSql}
+            ${planSql}
+        `
+      : Promise.resolve([]),
+    prisma.$queryRaw<
+      Array<{ started_count: number; stopped_count: number; unique_credentials: number }>
+    >`
+      SELECT
+        COUNT(*)::int AS started_count,
+        COUNT(*) FILTER (WHERE rs.status = 'STOP'::"RadiusAcctStatus")::int AS stopped_count,
+        COUNT(DISTINCT rs.credential_id)::int AS unique_credentials
+      FROM wf_radius_session rs
+      WHERE rs.org_id = ${orgId}
+        AND rs.started_at >= ${windowFrom}
+        AND rs.started_at <= ${windowTo}
+        ${stationSql}
+        ${planSql}
+    `,
+    prisma.$queryRaw<Array<{ hour_start: Date; sessions_started: number; total_bytes: string }>>`
+      SELECT
+        (date_trunc('hour', rs.started_at AT TIME ZONE 'Asia/Yangon') AT TIME ZONE 'Asia/Yangon') AS hour_start,
+        COUNT(*)::int AS sessions_started,
+        COALESCE(SUM(COALESCE(rs."totalBytes", 0)), 0)::text AS total_bytes
+      FROM wf_radius_session rs
+      WHERE rs.org_id = ${orgId}
+        AND rs.started_at >= ${windowFrom}
+        AND rs.started_at <= ${windowTo}
+        ${stationSql}
+        ${planSql}
+      GROUP BY 1
+    `,
+    prisma.$queryRaw<
+      Array<{ station_id: string; status: string; sessions: number; total_bytes: string }>
+    >`
+      SELECT
+        rs.station_id,
+        rs.status::text AS status,
+        COUNT(*)::int AS sessions,
+        COALESCE(SUM(COALESCE(rs."totalBytes", 0)), 0)::text AS total_bytes
+      FROM wf_radius_session rs
+      WHERE rs.org_id = ${orgId}
+        AND rs.started_at >= ${windowFrom}
+        AND rs.started_at <= ${windowTo}
+        AND rs.station_id IS NOT NULL
+        ${stationSql}
+        ${planSql}
+      GROUP BY rs.station_id, rs.status
+    `,
+  ]);
+
+  const active = activeRows[0];
+  const summary = summaryRows[0];
+  const sessionHourMap = new Map<string, { count: number; bytes: number }>();
+  for (const row of hourRows) {
+    sessionHourMap.set(hourKey(new Date(row.hour_start)), {
+      count: row.sessions_started,
+      bytes: textToSafeNumber(row.total_bytes),
+    });
+  }
+
+  const siteSessionMap = new Map<
+    string,
+    { radiusStart: number; radiusInterim: number; radiusStop: number; totalBytes: number }
+  >();
+  for (const row of siteRows) {
+    const site = siteSessionMap.get(row.station_id) ?? {
+      radiusStart: 0,
+      radiusInterim: 0,
+      radiusStop: 0,
+      totalBytes: 0,
+    };
+    if (row.status === 'START') site.radiusStart += row.sessions;
+    else if (row.status === 'INTERIM') site.radiusInterim += row.sessions;
+    else if (row.status === 'STOP') site.radiusStop += row.sessions;
+    site.totalBytes += textToSafeNumber(row.total_bytes);
+    siteSessionMap.set(row.station_id, site);
+  }
+
+  return {
+    activeSessions: active?.active_count ?? 0,
+    activeBytes: textToSafeNumber(active?.active_bytes),
+    stalledSessions: active?.stalled_count ?? 0,
+    sessionsStarted: summary?.started_count ?? 0,
+    sessionsStopped: summary?.stopped_count ?? 0,
+    uniqueCredentials: summary?.unique_credentials ?? 0,
+    sessionHourMap,
+    siteSessionMap,
+  };
 }
 
 export async function buildLiveOpsAnalytics(
@@ -234,21 +412,6 @@ export async function buildLiveOpsAnalytics(
   const { windowFrom, windowTo, isToday } = resolveWindow(dayStart);
   const now = new Date();
   const scope = stationScope(filters);
-  const planCred = planCredentialFilter(filters);
-
-  const sessionWhere: Prisma.RadiusSessionWhereInput = {
-    orgId,
-    startedAt: { gte: windowFrom, lte: windowTo },
-    ...scope,
-    ...planCred,
-  };
-
-  const activeWhere: Prisma.RadiusSessionWhereInput = {
-    orgId,
-    status: { in: ['START', 'INTERIM'] },
-    ...scope,
-    ...planCred,
-  };
 
   const orderWhere: Prisma.SaleOrderWhereInput = {
     orgId,
@@ -262,8 +425,7 @@ export async function buildLiveOpsAnalytics(
   };
 
   const [
-    activeSessions,
-    windowSessions,
+    sessionRollup,
     windowOrders,
     paymentsCount,
     salesTodayAgg,
@@ -271,29 +433,7 @@ export async function buildLiveOpsAnalytics(
     stations,
     tokenStatusMap,
   ] = await Promise.all([
-    isToday
-      ? prisma.radiusSession.findMany({
-          where: activeWhere,
-          select: {
-            id: true,
-            totalBytes: true,
-            startedAt: true,
-            lastInterimAt: true,
-            stationId: true,
-          },
-        })
-      : Promise.resolve([]),
-    prisma.radiusSession.findMany({
-      where: sessionWhere,
-      select: {
-        id: true,
-        status: true,
-        startedAt: true,
-        totalBytes: true,
-        stationId: true,
-        credentialId: true,
-      },
-    }),
+    loadSessionRollup(prisma, orgId, windowFrom, windowTo, isToday, now, filters),
     prisma.saleOrder.findMany({
       where: orderWhere,
       select: {
@@ -351,48 +491,6 @@ export async function buildLiveOpsAnalytics(
     loadTokenEventsByStation(prisma, orgId, windowFrom, windowTo, filters),
   ]);
 
-  const stalledSessions = activeSessions.filter((s) =>
-    isSessionStalled(s.startedAt, s.lastInterimAt, now)
-  ).length;
-
-  const activeBytes = activeSessions.reduce(
-    (sum, s) => sum + bigintToNumber(s.totalBytes),
-    0
-  );
-
-  const credentialIds = new Set<string>();
-  const sessionHourMap = new Map<string, { count: number; bytes: number }>();
-  const siteSessionMap = new Map<
-    string,
-    { radiusStart: number; radiusInterim: number; radiusStop: number; totalBytes: number }
-  >();
-
-  let sessionsStopped = 0;
-
-  for (const session of windowSessions) {
-    if (session.credentialId) credentialIds.add(session.credentialId);
-    if (session.status === 'STOP') sessionsStopped += 1;
-
-    const key = hourKey(session.startedAt);
-    const hour = sessionHourMap.get(key) ?? { count: 0, bytes: 0 };
-    hour.count += 1;
-    hour.bytes += bigintToNumber(session.totalBytes);
-    sessionHourMap.set(key, hour);
-
-    if (!session.stationId) continue;
-    const site = siteSessionMap.get(session.stationId) ?? {
-      radiusStart: 0,
-      radiusInterim: 0,
-      radiusStop: 0,
-      totalBytes: 0,
-    };
-    if (session.status === 'START') site.radiusStart += 1;
-    else if (session.status === 'INTERIM') site.radiusInterim += 1;
-    else if (session.status === 'STOP') site.radiusStop += 1;
-    site.totalBytes += bigintToNumber(session.totalBytes);
-    siteSessionMap.set(session.stationId, site);
-  }
-
   const orderHourMap = new Map<string, { count: number; revenue: number }>();
   let revenue = 0;
 
@@ -408,7 +506,7 @@ export async function buildLiveOpsAnalytics(
   }
 
   const bySite: LiveOpsSiteRow[] = stations.map((station) => {
-    const sessions = siteSessionMap.get(station.id) ?? {
+    const sessions = sessionRollup.siteSessionMap.get(station.id) ?? {
       radiusStart: 0,
       radiusInterim: 0,
       radiusStop: 0,
@@ -429,21 +527,21 @@ export async function buildLiveOpsAnalytics(
 
   return {
     summary: {
-      activeSessions: activeSessions.length,
-      activeBytes,
-      stalledSessions,
-      sessionsStarted: windowSessions.length,
-      sessionsStopped,
+      activeSessions: sessionRollup.activeSessions,
+      activeBytes: sessionRollup.activeBytes,
+      stalledSessions: sessionRollup.stalledSessions,
+      sessionsStarted: sessionRollup.sessionsStarted,
+      sessionsStopped: sessionRollup.sessionsStopped,
       ordersCount: windowOrders.length,
       revenue: Math.round(revenue * 100) / 100,
       paymentsCount,
-      uniqueCredentials: credentialIds.size,
+      uniqueCredentials: sessionRollup.uniqueCredentials,
       todayOrders: salesTodayAgg._sum.ordersCount ?? 0,
       todayRevenue: decimalToNumber(salesTodayAgg._sum.revenue),
       todaySessions: usageTodayAgg._sum.sessionsCount ?? 0,
       todayBytes: bigintToNumber(usageTodayAgg._sum.totalBytes),
     },
-    hourlyTrend: buildHourlySeries(windowFrom, sessionHourMap, orderHourMap),
+    hourlyTrend: buildHourlySeries(windowFrom, sessionRollup.sessionHourMap, orderHourMap),
     bySite: bySite.sort(
       (a, b) =>
         b.radiusStart + b.radiusInterim - (a.radiusStart + a.radiusInterim) ||

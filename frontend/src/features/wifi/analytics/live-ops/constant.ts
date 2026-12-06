@@ -21,7 +21,7 @@ export const REFRESH_INTERVAL_OPTIONS: { value: number; label: string }[] = [
   { value: 300_000, label: "5 min" },
 ];
 
-export const DEFAULT_REFRESH_MS = 30_000;
+export const DEFAULT_REFRESH_MS = 60_000;
 
 export const SESSION_STATUS_COLOR: Record<string, string> = {
   START: "processing",

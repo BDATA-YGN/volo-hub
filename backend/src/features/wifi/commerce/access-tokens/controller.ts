@@ -107,9 +107,6 @@ const credentialSelect = {
       },
     },
   },
-  _count: {
-    select: { captivePortalSessions: true },
-  },
 } satisfies Prisma.CredentialSelect;
 
 type CredentialRow = Prisma.CredentialGetPayload<{ select: typeof credentialSelect }>;
@@ -134,7 +131,8 @@ function serializeCredential(
   row: CredentialRow,
   permissionCtx: CredentialPermissionContext,
   revokeWindowMinutes: number,
-  firstLoginAt?: Date | null
+  firstLoginAt?: Date | null,
+  captiveSessionCount = 0
 ) {
   const saleItem = row.salesItems[0];
   const actions = resolveCredentialActions(
@@ -162,7 +160,7 @@ function serializeCredential(
     revokedAt: row.revokedAt?.toISOString() ?? null,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
-    captiveSessionCount: row._count.captivePortalSessions,
+    captiveSessionCount,
     actions,
     sale: saleItem
       ? {
@@ -516,8 +514,26 @@ async function loadTokenSessionHistory(
 
 function generateOrderNo(): string {
   const date = appDayKey(new Date()).replace(/-/g, '');
-  const rand = crypto.randomBytes(2).toString('hex').toUpperCase();
+  const rand = crypto.randomBytes(4).toString('hex').toUpperCase();
   return `SO-${date}-${rand}`;
+}
+
+/** Full portal-session count for these credentials only. No org, status, or date filter. */
+async function loadCaptiveSessionCounts(
+  prisma: PrismaClient,
+  credentialIds: string[]
+): Promise<Map<string, number>> {
+  const map = new Map<string, number>();
+  if (credentialIds.length === 0) return map;
+  const groups = await prisma.captivePortalSession.groupBy({
+    by: ['credentialId'],
+    where: { credentialId: { in: credentialIds } },
+    _count: { _all: true },
+  });
+  for (const group of groups) {
+    map.set(group.credentialId, group._count._all);
+  }
+  return map;
 }
 
 function isRetryableSaleConflict(err: unknown): boolean {
@@ -959,7 +975,10 @@ export class CommerceAccessTokensController {
             activatedAt: row.activatedAt,
             createdAt: row.createdAt,
           });
-          const firstLoginMap = await loadFirstLoginAtMap(this.prisma, orgId, [row]);
+          const [firstLoginMap, captiveCounts] = await Promise.all([
+            loadFirstLoginAtMap(this.prisma, orgId, [row]),
+            loadCaptiveSessionCounts(this.prisma, [row.id]),
+          ]);
 
           return responseSuccess(res, {
             message: 'Success',
@@ -968,7 +987,8 @@ export class CommerceAccessTokensController {
                 row,
                 permissionCtx,
                 revokeWindowMinutes,
-                firstLoginMap.get(row.id) ?? null
+                firstLoginMap.get(row.id) ?? null,
+                captiveCounts.get(row.id) ?? 0
               ),
               ...sessions,
             },
@@ -1040,7 +1060,13 @@ export class CommerceAccessTokensController {
           statusGroups.map((g) => [g.status, g._count._all])
         );
 
-        const firstLoginMap = await loadFirstLoginAtMap(this.prisma, orgId, rows);
+        const [firstLoginMap, captiveCounts] = await Promise.all([
+          loadFirstLoginAtMap(this.prisma, orgId, rows),
+          loadCaptiveSessionCounts(
+            this.prisma,
+            rows.map((row) => row.id)
+          ),
+        ]);
 
         responseSuccess(res, {
           message: 'Success',
@@ -1049,7 +1075,8 @@ export class CommerceAccessTokensController {
               row,
               permissionCtx,
               revokeWindowMinutes,
-              firstLoginMap.get(row.id) ?? null
+              firstLoginMap.get(row.id) ?? null,
+              captiveCounts.get(row.id) ?? 0
             )
           ),
           meta: {
@@ -1345,7 +1372,6 @@ export class CommerceAccessTokensController {
                   station: issuedStation,
                   reseller: issuedReseller,
                   salesItems: [] as CredentialRow['salesItems'],
-                  _count: { captivePortalSessions: 0 },
                 };
               });
 
@@ -1598,6 +1624,9 @@ export class CommerceAccessTokensController {
           where: { id, orgId, deletedAt: null },
           select: credentialSelect,
         });
+        const captiveCounts = row
+          ? await loadCaptiveSessionCounts(this.prisma, [row.id])
+          : new Map<string, number>();
 
         const actionLabels: Record<string, string> = {
           pause: 'paused',
@@ -1618,7 +1647,13 @@ export class CommerceAccessTokensController {
                 ? 'Open sessions were cleared and the token was restored (activated, or expired if the calendar expiry already passed).'
               : `Access token ${actionLabels[value.action] ?? 'updated'}`,
           data: row
-            ? serializeCredential(row, permissionCtx, revokeWindowMinutes)
+            ? serializeCredential(
+                row,
+                permissionCtx,
+                revokeWindowMinutes,
+                null,
+                captiveCounts.get(row.id) ?? 0
+              )
             : null,
         });
       } catch (err: unknown) {

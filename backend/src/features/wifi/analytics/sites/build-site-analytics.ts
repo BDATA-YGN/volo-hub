@@ -1,4 +1,5 @@
 import { Prisma, PrismaClient } from '@/generated/prisma/client';
+import { scopedRadiusSessionsSql } from './scoped-radius-sessions';
 import { commissionForLine } from '@/jobs/reporting/lib/commission';
 import {
   appDayKey as utcDayKey,
@@ -315,16 +316,16 @@ async function buildHourlyTrendFromLive(
     `,
     prisma.$queryRaw<HourlyRadiusRow[]>`
       SELECT
-        EXTRACT(HOUR FROM timezone('Asia/Yangon', rs.started_at))::int AS hour,
-        COALESCE(rs.station_id, c.station_id) AS "stationId",
+        EXTRACT(HOUR FROM timezone('Asia/Yangon', s.started_at))::int AS hour,
+        s.station_id AS "stationId",
         COUNT(*)::int AS "sessionsCount",
-        COALESCE(SUM(COALESCE(rs."totalBytes", 0)), 0) AS "totalBytes"
-      FROM wf_radius_session rs
-      LEFT JOIN wf_credential c ON c.id = rs.credential_id
-      WHERE (rs.org_id = ${orgId} OR c.org_id = ${orgId})
-        AND rs.started_at >= ${periodFrom}
-        AND rs.started_at <= ${periodTo}
-        AND COALESCE(rs.station_id, c.station_id) IN (${Prisma.join(stationIds)})
+        COALESCE(SUM(COALESCE(s.total_bytes, 0)), 0) AS "totalBytes"
+      FROM ${scopedRadiusSessionsSql(
+        orgId,
+        periodFrom,
+        periodTo,
+        Prisma.sql`IN (${Prisma.join(stationIds)})`
+      )} s
       GROUP BY 1, 2
     `,
     prisma.commissionRule.findMany({
@@ -1094,41 +1095,41 @@ async function aggregateFromLiveOrders(
     `,
     prisma.$queryRaw<LiveRadiusSiteRow[]>`
       SELECT
-        COALESCE(rs.station_id, c.station_id) AS "stationId",
+        s.station_id AS "stationId",
         COUNT(*)::int AS "sessionsCount",
-        COUNT(DISTINCT rs.credential_id)::int AS "uniqueCredentials",
-        COALESCE(SUM(COALESCE(rs."totalBytes", 0)), 0) AS "totalBytes",
-        COALESCE(SUM(COALESCE(rs."sessionTimeSec", 0)), 0)::int AS "totalSessionTimeSec"
-      FROM wf_radius_session rs
-      LEFT JOIN wf_credential c ON c.id = rs.credential_id
-      WHERE (rs.org_id = ${orgId} OR c.org_id = ${orgId})
-        AND rs.started_at >= ${periodFrom}
-        AND rs.started_at <= ${periodTo}
-        AND COALESCE(rs.station_id, c.station_id) IN (${Prisma.join(stationIds)})
+        COUNT(DISTINCT s.credential_id)::int AS "uniqueCredentials",
+        COALESCE(SUM(COALESCE(s.total_bytes, 0)), 0) AS "totalBytes",
+        COALESCE(SUM(s.session_time_sec), 0)::int AS "totalSessionTimeSec"
+      FROM ${scopedRadiusSessionsSql(
+        orgId,
+        periodFrom,
+        periodTo,
+        Prisma.sql`IN (${Prisma.join(stationIds)})`
+      )} s
       GROUP BY 1
     `,
     prisma.$queryRaw<LiveRadiusDayRow[]>`
       SELECT
-        (timezone('Asia/Yangon', rs.started_at))::date AS day,
-        COALESCE(rs.station_id, c.station_id) AS "stationId",
+        (timezone('Asia/Yangon', s.started_at))::date AS day,
+        s.station_id AS "stationId",
         COUNT(*)::int AS "sessionsCount",
-        COALESCE(SUM(COALESCE(rs."totalBytes", 0)), 0) AS "totalBytes"
-      FROM wf_radius_session rs
-      LEFT JOIN wf_credential c ON c.id = rs.credential_id
-      WHERE (rs.org_id = ${orgId} OR c.org_id = ${orgId})
-        AND rs.started_at >= ${periodFrom}
-        AND rs.started_at <= ${periodTo}
-        AND COALESCE(rs.station_id, c.station_id) IN (${Prisma.join(stationIds)})
+        COALESCE(SUM(COALESCE(s.total_bytes, 0)), 0) AS "totalBytes"
+      FROM ${scopedRadiusSessionsSql(
+        orgId,
+        periodFrom,
+        periodTo,
+        Prisma.sql`IN (${Prisma.join(stationIds)})`
+      )} s
       GROUP BY 1, 2
     `,
     prisma.$queryRaw<{ n: number }[]>`
-      SELECT COUNT(DISTINCT rs.credential_id)::int AS n
-      FROM wf_radius_session rs
-      LEFT JOIN wf_credential c ON c.id = rs.credential_id
-      WHERE (rs.org_id = ${orgId} OR c.org_id = ${orgId})
-        AND rs.started_at >= ${periodFrom}
-        AND rs.started_at <= ${periodTo}
-        AND COALESCE(rs.station_id, c.station_id) IN (${Prisma.join(stationIds)})
+      SELECT COUNT(DISTINCT s.credential_id)::int AS n
+      FROM ${scopedRadiusSessionsSql(
+        orgId,
+        periodFrom,
+        periodTo,
+        Prisma.sql`IN (${Prisma.join(stationIds)})`
+      )} s
     `,
     prisma.commissionRule.findMany({
       where: { orgId, deletedAt: null, isActive: true },

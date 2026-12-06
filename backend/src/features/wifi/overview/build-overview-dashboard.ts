@@ -89,13 +89,80 @@ function decimalToNumber(value: Prisma.Decimal | null | undefined): number {
   return Number(value ?? 0);
 }
 
-function isSessionStalled(
-  startedAt: Date,
-  lastInterimAt: Date | null,
-  now: Date = new Date()
-): boolean {
-  const lastSeen = lastInterimAt ?? startedAt;
-  return now.getTime() - lastSeen.getTime() > STALLED_SESSION_MINUTES * 60 * 1000;
+function textToSafeNumber(value: string | bigint | number | null | undefined): number {
+  if (value == null) return 0;
+  try {
+    const n = typeof value === 'bigint' ? value : BigInt(value);
+    const asNumber = Number(n);
+    return Number.isSafeInteger(asNumber) ? asNumber : 0;
+  } catch {
+    return 0;
+  }
+}
+
+type OverviewActiveSessions = {
+  count: number;
+  bytes: number;
+  stalled: number;
+  byStation: Map<string, number>;
+  stalledByStation: Map<string, number>;
+};
+
+async function loadOverviewActiveSessions(
+  prisma: PrismaClient,
+  orgId: string,
+  allowedStationIds: string[] | null,
+  now: Date
+): Promise<OverviewActiveSessions> {
+  const empty: OverviewActiveSessions = {
+    count: 0,
+    bytes: 0,
+    stalled: 0,
+    byStation: new Map(),
+    stalledByStation: new Map(),
+  };
+  if (allowedStationIds && allowedStationIds.length === 0) return empty;
+
+  const stationSql = allowedStationIds
+    ? Prisma.sql`AND rs.station_id IN (${Prisma.join(allowedStationIds)})`
+    : Prisma.empty;
+  const stalledBefore = new Date(now.getTime() - STALLED_SESSION_MINUTES * 60 * 1000);
+  const rows = await prisma.$queryRaw<
+    Array<{
+      station_id: string | null;
+      active_count: number;
+      active_bytes: string;
+      stalled_count: number;
+    }>
+  >`
+    SELECT
+      rs.station_id,
+      COUNT(*)::int AS active_count,
+      COALESCE(SUM(COALESCE(rs."totalBytes", 0)), 0)::text AS active_bytes,
+      COUNT(*) FILTER (
+        WHERE COALESCE(rs.last_interim_at, rs.started_at) < ${stalledBefore}
+      )::int AS stalled_count
+    FROM wf_radius_session rs
+    WHERE rs.org_id = ${orgId}
+      AND rs.status IN ('START'::"RadiusAcctStatus", 'INTERIM'::"RadiusAcctStatus")
+      ${stationSql}
+    GROUP BY rs.station_id
+  `;
+
+  const byStation = new Map<string, number>();
+  const stalledByStation = new Map<string, number>();
+  let count = 0;
+  let bytes = 0;
+  let stalled = 0;
+  for (const row of rows) {
+    count += row.active_count;
+    bytes += textToSafeNumber(row.active_bytes);
+    stalled += row.stalled_count;
+    if (!row.station_id) continue;
+    byStation.set(row.station_id, row.active_count);
+    if (row.stalled_count > 0) stalledByStation.set(row.station_id, row.stalled_count);
+  }
+  return { count, bytes, stalled, byStation, stalledByStation };
 }
 
 function resolvePersona(consoleRole: string, orgRoleCodes: string[]): string {
@@ -167,7 +234,7 @@ export async function buildOverviewDashboard(
   };
 
   const [
-    activeSessions,
+    activeSessionStats,
     todayUsageAgg,
     weekSalesRows,
     weekUsageRows,
@@ -183,20 +250,7 @@ export async function buildOverviewDashboard(
     orgRoleCodes,
     stations,
   ] = await Promise.all([
-    prisma.radiusSession.findMany({
-      where: {
-        orgId,
-        status: { in: ['START', 'INTERIM'] },
-        ...(allowedStationIds ? { stationId: { in: allowedStationIds } } : {}),
-      },
-      select: {
-        id: true,
-        totalBytes: true,
-        stationId: true,
-        startedAt: true,
-        lastInterimAt: true,
-      },
-    }),
+    loadOverviewActiveSessions(prisma, orgId, allowedStationIds, now),
     prisma.dailyRadiusUsageStat.aggregate({
       where: {
         orgId,
@@ -320,25 +374,10 @@ export async function buildOverviewDashboard(
     _sum: { total: true },
   });
 
-  const activeBytes = activeSessions.reduce(
-    (sum, s) => sum + bigintToNumber(s.totalBytes),
-    0
-  );
-
-  const activeByStation = new Map<string, number>();
-  const stalledByStation = new Map<string, number>();
-  let stalledSessionCount = 0;
-  for (const s of activeSessions) {
-    if (s.stationId) {
-      activeByStation.set(s.stationId, (activeByStation.get(s.stationId) ?? 0) + 1);
-    }
-    if (isSessionStalled(s.startedAt, s.lastInterimAt, now)) {
-      stalledSessionCount += 1;
-      if (s.stationId) {
-        stalledByStation.set(s.stationId, (stalledByStation.get(s.stationId) ?? 0) + 1);
-      }
-    }
-  }
+  const activeBytes = activeSessionStats.bytes;
+  const activeByStation = activeSessionStats.byStation;
+  const stalledByStation = activeSessionStats.stalledByStation;
+  const stalledSessionCount = activeSessionStats.stalled;
 
   const salesByDay = new Map<string, { revenue: number; orders: number }>();
   for (const row of weekSalesRows) {
@@ -454,7 +493,7 @@ export async function buildOverviewDashboard(
 
   return {
     summary: {
-      activeSessions: activeSessions.length,
+      activeSessions: activeSessionStats.count,
       activeBytes,
       stalledSessions: stalledSessionCount,
       todaySessions: todayUsageAgg._sum.sessionsCount ?? 0,

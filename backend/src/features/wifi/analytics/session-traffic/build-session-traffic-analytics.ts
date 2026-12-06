@@ -100,15 +100,6 @@ function bigintToNumber(value: bigint | number | string | null | undefined): num
   return Number.isFinite(n) ? n : 0;
 }
 
-function sessionUserKey(session: {
-  credentialId: string | null;
-  userName?: string | null;
-}): string | null {
-  if (session.credentialId) return `c:${session.credentialId}`;
-  const name = session.userName?.trim();
-  return name ? `u:${name.toLowerCase()}` : null;
-}
-
 function emptySummary(): SessionTrafficSummary {
   return {
     sessionsCount: 0,
@@ -240,24 +231,50 @@ async function loadPlanMeta(
   return plans;
 }
 
+function trafficStationSql(filters?: TrafficFilters): Prisma.Sql {
+  return filters?.stationId
+    ? Prisma.sql`AND rs.station_id = ${filters.stationId}`
+    : Prisma.empty;
+}
+
+function trafficPlanSql(filters?: TrafficFilters): Prisma.Sql {
+  return filters?.planId ? Prisma.sql`AND c.plan_id = ${filters.planId}` : Prisma.empty;
+}
+
+const trafficUserKeySql = Prisma.sql`
+  CASE
+    WHEN rs.credential_id IS NOT NULL THEN 'c:' || rs.credential_id::text
+    WHEN NULLIF(btrim(rs.user_name), '') IS NOT NULL THEN 'u:' || lower(btrim(rs.user_name))
+    ELSE NULL
+  END
+`;
+
+const trafficBilledBytesSql = Prisma.sql`
+  CASE
+    WHEN COALESCE(rs."totalBytes", 0) <> 0 THEN COALESCE(rs."totalBytes", 0)
+    ELSE COALESCE(rs."inputBytes", 0) + COALESCE(rs."outputBytes", 0)
+  END
+`;
+
 async function loadActiveSessions(
   prisma: PrismaClient,
   orgId: string,
   filters?: TrafficFilters
 ): Promise<{ count: number; totalBytes: number }> {
-  const sessions = await prisma.radiusSession.findMany({
-    where: {
-      orgId,
-      status: { in: ['START', 'INTERIM'] },
-      ...(filters?.stationId ? { stationId: filters.stationId } : {}),
-      ...(filters?.planId ? { credential: { planId: filters.planId } } : {}),
-    },
-    select: { totalBytes: true },
-  });
-
+  const rows = await prisma.$queryRaw<Array<{ n: number; bytes: string }>>`
+    SELECT
+      COUNT(*)::int AS n,
+      COALESCE(SUM(COALESCE(rs."totalBytes", 0)), 0)::text AS bytes
+    FROM wf_radius_session rs
+    LEFT JOIN wf_credential c ON c.id = rs.credential_id
+    WHERE rs.org_id = ${orgId}
+      AND rs.status IN ('START'::"RadiusAcctStatus", 'INTERIM'::"RadiusAcctStatus")
+      ${trafficStationSql(filters)}
+      ${trafficPlanSql(filters)}
+  `;
   return {
-    count: sessions.length,
-    totalBytes: sessions.reduce((sum, s) => sum + bigintToNumber(s.totalBytes), 0),
+    count: rows[0]?.n ?? 0,
+    totalBytes: bigintToNumber(rows[0]?.bytes),
   };
 }
 
@@ -442,187 +459,194 @@ async function aggregateFromLiveSessions(
   filters?: TrafficFilters,
   grain: TrendGranularity = 'daily'
 ): Promise<SessionTrafficPayload> {
-  const sessions = await prisma.radiusSession.findMany({
-    where: {
-      orgId,
-      startedAt: { gte: periodFrom, lte: periodTo },
-      ...(filters?.stationId ? { stationId: filters.stationId } : {}),
-      ...(filters?.planId ? { credential: { planId: filters.planId } } : {}),
-    },
-    select: {
-      stationId: true,
-      credentialId: true,
-      userName: true,
-      startedAt: true,
-      inputBytes: true,
-      outputBytes: true,
-      totalBytes: true,
-      sessionTimeSec: true,
-      terminateCause: true,
-      credential: { select: { planId: true, stationId: true } },
-    },
-  });
+  const stationSql = trafficStationSql(filters);
+  const planSql = trafficPlanSql(filters);
+  const bucketSql =
+    grain === 'hourly'
+      ? Prisma.sql`to_char(timezone('Asia/Yangon', rs.started_at), 'YYYY-MM-DD"T"HH24":00:00')`
+      : Prisma.sql`to_char(timezone('Asia/Yangon', rs.started_at), 'YYYY-MM-DD')`;
+  const periodSql = Prisma.sql`
+    rs.org_id = ${orgId}
+    AND rs.started_at >= ${periodFrom}
+    AND rs.started_at <= ${periodTo}
+    ${stationSql}
+    ${planSql}
+  `;
 
-  const siteMap = new Map<string, SessionTrafficSiteRow>();
-  const planMap = new Map<string, SessionTrafficPlanRow>();
-  const siteUserKeys = new Map<string, Set<string>>();
-  const planUserKeys = new Map<string, Set<string>>();
-  const usageByDay = new Map<
-    string,
-    {
-      sessionsCount: number;
-      totalInputBytes: number;
-      totalOutputBytes: number;
-      totalBytes: number;
-      credentialIds: Set<string>;
-    }
-  >();
-  const terminateMap = new Map<string, number>();
-  const uniqueCredentialIds = new Set<string>();
+  const [summaryRows, bucketRows, siteRows, planRows, causeRows, active] = await Promise.all([
+    prisma.$queryRaw<
+      Array<{
+        sessions_count: number;
+        unique_credentials: number;
+        total_input_bytes: string;
+        total_output_bytes: string;
+        total_bytes: string;
+        total_session_time_sec: number;
+      }>
+    >`
+      SELECT
+        COUNT(*)::int AS sessions_count,
+        COUNT(DISTINCT ${trafficUserKeySql})::int AS unique_credentials,
+        COALESCE(SUM(COALESCE(rs."inputBytes", 0)), 0)::text AS total_input_bytes,
+        COALESCE(SUM(COALESCE(rs."outputBytes", 0)), 0)::text AS total_output_bytes,
+        COALESCE(SUM(${trafficBilledBytesSql}), 0)::text AS total_bytes,
+        COALESCE(SUM(COALESCE(rs."sessionTimeSec", 0)), 0)::int AS total_session_time_sec
+      FROM wf_radius_session rs
+      LEFT JOIN wf_credential c ON c.id = rs.credential_id
+      WHERE ${periodSql}
+    `,
+    prisma.$queryRaw<
+      Array<{
+        bucket: string;
+        sessions_count: number;
+        unique_credentials: number;
+        total_input_bytes: string;
+        total_output_bytes: string;
+        total_bytes: string;
+      }>
+    >`
+      SELECT
+        ${bucketSql} AS bucket,
+        COUNT(*)::int AS sessions_count,
+        COUNT(DISTINCT ${trafficUserKeySql})::int AS unique_credentials,
+        COALESCE(SUM(COALESCE(rs."inputBytes", 0)), 0)::text AS total_input_bytes,
+        COALESCE(SUM(COALESCE(rs."outputBytes", 0)), 0)::text AS total_output_bytes,
+        COALESCE(SUM(${trafficBilledBytesSql}), 0)::text AS total_bytes
+      FROM wf_radius_session rs
+      LEFT JOIN wf_credential c ON c.id = rs.credential_id
+      WHERE ${periodSql}
+      GROUP BY 1
+    `,
+    prisma.$queryRaw<
+      Array<{
+        station_id: string;
+        sessions_count: number;
+        unique_credentials: number;
+        total_input_bytes: string;
+        total_output_bytes: string;
+        total_bytes: string;
+        total_session_time_sec: number;
+      }>
+    >`
+      SELECT
+        COALESCE(rs.station_id, c.station_id) AS station_id,
+        COUNT(*)::int AS sessions_count,
+        COUNT(DISTINCT ${trafficUserKeySql})::int AS unique_credentials,
+        COALESCE(SUM(COALESCE(rs."inputBytes", 0)), 0)::text AS total_input_bytes,
+        COALESCE(SUM(COALESCE(rs."outputBytes", 0)), 0)::text AS total_output_bytes,
+        COALESCE(SUM(${trafficBilledBytesSql}), 0)::text AS total_bytes,
+        COALESCE(SUM(COALESCE(rs."sessionTimeSec", 0)), 0)::int AS total_session_time_sec
+      FROM wf_radius_session rs
+      LEFT JOIN wf_credential c ON c.id = rs.credential_id
+      WHERE ${periodSql}
+        AND COALESCE(rs.station_id, c.station_id) IS NOT NULL
+      GROUP BY 1
+    `,
+    prisma.$queryRaw<
+      Array<{
+        plan_id: string;
+        sessions_count: number;
+        unique_credentials: number;
+        total_input_bytes: string;
+        total_output_bytes: string;
+        total_bytes: string;
+        total_session_time_sec: number;
+      }>
+    >`
+      SELECT
+        c.plan_id,
+        COUNT(*)::int AS sessions_count,
+        COUNT(DISTINCT ${trafficUserKeySql})::int AS unique_credentials,
+        COALESCE(SUM(COALESCE(rs."inputBytes", 0)), 0)::text AS total_input_bytes,
+        COALESCE(SUM(COALESCE(rs."outputBytes", 0)), 0)::text AS total_output_bytes,
+        COALESCE(SUM(${trafficBilledBytesSql}), 0)::text AS total_bytes,
+        COALESCE(SUM(COALESCE(rs."sessionTimeSec", 0)), 0)::int AS total_session_time_sec
+      FROM wf_radius_session rs
+      LEFT JOIN wf_credential c ON c.id = rs.credential_id
+      WHERE ${periodSql}
+        AND c.plan_id IS NOT NULL
+      GROUP BY c.plan_id
+    `,
+    prisma.$queryRaw<Array<{ cause: string; count: number }>>`
+      SELECT
+        CASE
+          WHEN btrim(rs.terminate_cause) = '' THEN 'Unknown'
+          ELSE btrim(rs.terminate_cause)
+        END AS cause,
+        COUNT(*)::int AS count
+      FROM wf_radius_session rs
+      LEFT JOIN wf_credential c ON c.id = rs.credential_id
+      WHERE ${periodSql}
+        AND rs.terminate_cause IS NOT NULL
+        AND rs.terminate_cause <> ''
+      GROUP BY 1
+    `,
+    loadActiveSessions(prisma, orgId, filters),
+  ]);
 
+  const summaryRow = summaryRows[0];
   const stationById = new Map(stations.map((s) => [s.id, s]));
   const planById = new Map(plans.map((p) => [p.id, p]));
-
-  let totalInputBytes = 0;
-  let totalOutputBytes = 0;
-  let totalBytes = 0;
-  let totalSessionTimeSec = 0;
-
-  for (const session of sessions) {
-    const inputBytes = bigintToNumber(session.inputBytes);
-    const outputBytes = bigintToNumber(session.outputBytes);
-    const bytes = bigintToNumber(session.totalBytes) || inputBytes + outputBytes;
-    const sessionTime = session.sessionTimeSec ?? 0;
-
-    totalInputBytes += inputBytes;
-    totalOutputBytes += outputBytes;
-    totalBytes += bytes;
-    totalSessionTimeSec += sessionTime;
-
-    const userKey = sessionUserKey(session);
-    if (userKey) uniqueCredentialIds.add(userKey);
-
-    if (session.terminateCause) {
-      const cause = session.terminateCause.trim() || 'Unknown';
-      terminateMap.set(cause, (terminateMap.get(cause) ?? 0) + 1);
-    }
-
-    const bucket = bucketKey(session.startedAt, grain);
-    const day = usageByDay.get(bucket) ?? {
-      sessionsCount: 0,
-      totalInputBytes: 0,
-      totalOutputBytes: 0,
-      totalBytes: 0,
-      credentialIds: new Set<string>(),
-    };
-    day.sessionsCount += 1;
-    day.totalInputBytes += inputBytes;
-    day.totalOutputBytes += outputBytes;
-    day.totalBytes += bytes;
-    if (userKey) day.credentialIds.add(userKey);
-    usageByDay.set(bucket, day);
-
-    const stationId = session.stationId ?? session.credential?.stationId ?? null;
-    if (stationId) {
-      const station = stationById.get(stationId);
-      const site =
-        siteMap.get(stationId) ??
-        ({
-          stationId,
-          code: station?.code ?? '—',
-          name: station?.name ?? 'Unknown site',
-          status: station?.status ?? 'UNKNOWN',
-          location: station?.location ?? null,
-          sessionsCount: 0,
-          uniqueCredentials: 0,
-          totalInputBytes: 0,
-          totalOutputBytes: 0,
-          totalBytes: 0,
-          totalSessionTimeSec: 0,
-        } as SessionTrafficSiteRow);
-      site.sessionsCount += 1;
-      site.totalInputBytes += inputBytes;
-      site.totalOutputBytes += outputBytes;
-      site.totalBytes += bytes;
-      site.totalSessionTimeSec += sessionTime;
-      siteMap.set(stationId, site);
-      if (userKey) {
-        const keys = siteUserKeys.get(stationId) ?? new Set<string>();
-        keys.add(userKey);
-        siteUserKeys.set(stationId, keys);
-      }
-    }
-
-    const planId = session.credential?.planId;
-    if (planId) {
-      const planMeta = planById.get(planId);
-      const plan =
-        planMap.get(planId) ??
-        ({
-          planId,
-          code: planMeta?.code ?? '—',
-          name: planMeta?.name ?? 'Unknown plan',
-          sessionsCount: 0,
-          uniqueCredentials: 0,
-          totalInputBytes: 0,
-          totalOutputBytes: 0,
-          totalBytes: 0,
-          totalSessionTimeSec: 0,
-        } as SessionTrafficPlanRow);
-      plan.sessionsCount += 1;
-      plan.totalInputBytes += inputBytes;
-      plan.totalOutputBytes += outputBytes;
-      plan.totalBytes += bytes;
-      plan.totalSessionTimeSec += sessionTime;
-      planMap.set(planId, plan);
-      if (userKey) {
-        const keys = planUserKeys.get(planId) ?? new Set<string>();
-        keys.add(userKey);
-        planUserKeys.set(planId, keys);
-      }
-    }
+  const siteMap = new Map<string, SessionTrafficSiteRow>();
+  for (const row of siteRows) {
+    const station = stationById.get(row.station_id);
+    siteMap.set(row.station_id, {
+      stationId: row.station_id,
+      code: station?.code ?? '—',
+      name: station?.name ?? 'Unknown site',
+      status: station?.status ?? 'UNKNOWN',
+      location: station?.location ?? null,
+      sessionsCount: row.sessions_count,
+      uniqueCredentials: row.unique_credentials,
+      totalInputBytes: bigintToNumber(row.total_input_bytes),
+      totalOutputBytes: bigintToNumber(row.total_output_bytes),
+      totalBytes: bigintToNumber(row.total_bytes),
+      totalSessionTimeSec: row.total_session_time_sec,
+    });
   }
-
-  for (const site of siteMap.values()) {
-    site.uniqueCredentials = siteUserKeys.get(site.stationId)?.size ?? 0;
+  const planMap = new Map<string, SessionTrafficPlanRow>();
+  for (const row of planRows) {
+    const planMeta = planById.get(row.plan_id);
+    planMap.set(row.plan_id, {
+      planId: row.plan_id,
+      code: planMeta?.code ?? '—',
+      name: planMeta?.name ?? 'Unknown plan',
+      sessionsCount: row.sessions_count,
+      uniqueCredentials: row.unique_credentials,
+      totalInputBytes: bigintToNumber(row.total_input_bytes),
+      totalOutputBytes: bigintToNumber(row.total_output_bytes),
+      totalBytes: bigintToNumber(row.total_bytes),
+      totalSessionTimeSec: row.total_session_time_sec,
+    });
   }
-  for (const plan of planMap.values()) {
-    plan.uniqueCredentials = planUserKeys.get(plan.planId)?.size ?? 0;
-  }
-
-  const active = await loadActiveSessions(prisma, orgId, filters);
-
-  const dailyTrend = mergeTrend(
-    new Map(
-      [...usageByDay.entries()].map(([date, day]) => [
-        date,
-        {
-          sessionsCount: day.sessionsCount,
-          totalInputBytes: day.totalInputBytes,
-          totalOutputBytes: day.totalOutputBytes,
-          totalBytes: day.totalBytes,
-          uniqueCredentials: day.credentialIds.size,
-        },
-      ])
-    ),
-    periodFrom,
-    periodTo,
-    grain
+  const usageByDay = new Map(
+    bucketRows.map((row) => [
+      row.bucket,
+      {
+        sessionsCount: row.sessions_count,
+        totalInputBytes: bigintToNumber(row.total_input_bytes),
+        totalOutputBytes: bigintToNumber(row.total_output_bytes),
+        totalBytes: bigintToNumber(row.total_bytes),
+        uniqueCredentials: row.unique_credentials,
+      },
+    ])
   );
 
-  const byTerminateCause = [...terminateMap.entries()]
-    .map(([cause, count]) => ({ cause, count }))
+  const dailyTrend = mergeTrend(usageByDay, periodFrom, periodTo, grain);
+
+  const byTerminateCause = causeRows
+    .map((row) => ({ cause: row.cause, count: row.count }))
     .sort((a, b) => b.count - a.count);
 
   return {
     summary: finalizeSummary(
       {
-        sessionsCount: sessions.length,
-        uniqueCredentials: uniqueCredentialIds.size,
-        totalInputBytes,
-        totalOutputBytes,
-        totalBytes,
-        totalSessionTimeSec,
+        sessionsCount: summaryRow?.sessions_count ?? 0,
+        uniqueCredentials: summaryRow?.unique_credentials ?? 0,
+        totalInputBytes: bigintToNumber(summaryRow?.total_input_bytes),
+        totalOutputBytes: bigintToNumber(summaryRow?.total_output_bytes),
+        totalBytes: bigintToNumber(summaryRow?.total_bytes),
+        totalSessionTimeSec: summaryRow?.total_session_time_sec ?? 0,
       },
       active.count,
       active.totalBytes

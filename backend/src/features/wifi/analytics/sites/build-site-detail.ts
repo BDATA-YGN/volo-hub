@@ -1,5 +1,6 @@
 import { Prisma, PrismaClient } from '@/generated/prisma/client';
 import { commissionForLine } from '@/jobs/reporting/lib/commission';
+import { scopedRadiusSessionsSql } from './scoped-radius-sessions';
 import type {
   SiteAnalyticsSource,
   SitePlanBreakdown,
@@ -190,14 +191,14 @@ async function loadSiteDetailLive(
     >`
       SELECT
         COUNT(*)::int AS "sessionsCount",
-        COUNT(DISTINCT rs.credential_id)::int AS "uniqueCredentials",
-        COALESCE(SUM(COALESCE(rs."totalBytes", 0)), 0) AS "totalBytes"
-      FROM wf_radius_session rs
-      LEFT JOIN wf_credential c ON c.id = rs.credential_id
-      WHERE (rs.org_id = ${orgId} OR c.org_id = ${orgId})
-        AND rs.started_at >= ${periodFrom}
-        AND rs.started_at <= ${periodTo}
-        AND COALESCE(rs.station_id, c.station_id) = ${station.stationId}
+        COUNT(DISTINCT s.credential_id)::int AS "uniqueCredentials",
+        COALESCE(SUM(COALESCE(s.total_bytes, 0)), 0) AS "totalBytes"
+      FROM ${scopedRadiusSessionsSql(
+        orgId,
+        periodFrom,
+        periodTo,
+        Prisma.sql`= ${station.stationId}`
+      )} s
     `,
     prisma.commissionRule.findMany({
       where: { orgId, deletedAt: null, isActive: true },
